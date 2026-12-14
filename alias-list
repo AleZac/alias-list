@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Visualizza gli alias Bash raggruppandoli in base ai commenti-sezione."""
+
+import argparse
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+ALIAS_RE = re.compile(r"""^\s*alias\s+([A-Za-z0-9_][A-Za-z0-9_-]*)\s*=\s*(.*?)\s*(?:#.*)?$""")
+EXPORT_ALIAS_RE = re.compile(r"""^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$""")
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+DIM = "\033[2m"
+
+
+def color_enabled(force=False):
+    return force or (sys.stdout.isatty() and os.environ.get("NO_COLOR") is None)
+
+
+def clean_comment(line):
+    text = line.lstrip()[1:].strip()
+    # Elimina decorazioni comuni: "# ===== DOCKER =====" -> "DOCKER".
+    text = re.sub(r"^[\s=*_~#-]+|[\s=*_~#-]+$", "", text).strip()
+    return text
+
+
+def is_separator(text):
+    return bool(text) and all(ch in "=-_*~# " for ch in text)
+
+
+def display_value(value):
+    value = value.strip()
+    # Rimuove le virgolette esterne solo per rendere la lettura più pulita.
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def parse_files(paths):
+    groups = []
+    current_title = "GENERALI"
+    current_items = []
+    seen = set()
+
+    def flush():
+        nonlocal current_items
+        if current_items:
+            groups.append((current_title, current_items))
+            current_items = []
+
+    for path in paths:
+        if not path.is_file():
+            continue
+
+        pending_comments = []
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            print(f"Impossibile leggere {path}: {exc}", file=sys.stderr)
+            continue
+
+        for line in lines:
+            stripped = line.strip()
+
+            if not stripped:
+                pending_comments.clear()
+                continue
+
+            if stripped.startswith("#"):
+                comment = clean_comment(stripped)
+                if comment and not is_separator(comment):
+                    pending_comments.append(comment)
+                continue
+
+            match = ALIAS_RE.match(line) or EXPORT_ALIAS_RE.match(line)
+            if match:
+                name, value = match.groups()
+                if name not in seen:
+                    # L'ultimo commento utile prima dell'alias è il titolo di sezione.
+                    if pending_comments:
+                        heading = pending_comments[-1]
+                        # I commenti brevi/esplicitamente titolati diventano intestazioni.
+                        if len(heading) <= 55:
+                            if current_items:
+                                flush()
+                            current_title = heading.upper()
+                    current_items.append((name, display_value(value), str(path)))
+                    seen.add(name)
+
+            pending_comments.clear()
+
+    flush()
+    return groups
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Visualizza gli alias Bash in sezioni, usando i commenti come titoli."
+    )
+    parser.add_argument(
+        "files", nargs="*", type=Path,
+        help="File da leggere (predefiniti: ~/.bashrc e ~/.bash_aliases)"
+    )
+    parser.add_argument("-q", "--search", help="Cerca nel nome o nel comando")
+    parser.add_argument("--no-color", action="store_true", help="Disattiva i colori")
+    args = parser.parse_args()
+
+    home = Path.home()
+    paths = args.files or [home / ".bashrc", home / ".bash_aliases"]
+    groups = parse_files(paths)
+
+    if args.search:
+        term = args.search.casefold()
+        groups = [
+            (title, [item for item in items
+                     if term in item[0].casefold() or term in item[1].casefold()])
+            for title, items in groups
+        ]
+        groups = [(title, items) for title, items in groups if items]
+
+    total = sum(len(items) for _, items in groups)
+    if not total:
+        print("Nessun alias trovato." if not args.search else f"Nessun alias trovato per: {args.search}")
+        return 0
+
+    use_color = color_enabled(args.no_color)
+    def paint(text, code):
+        return f"{code}{text}{RESET}" if use_color else text
+
+    width = min(max(shutil.get_terminal_size((100, 24)).columns, 60), 120)
+    title = "ALIAS DISPONIBILI"
+    print()
+    print(paint(f"  {title}", BOLD + CYAN))
+    print(paint("  " + "─" * (len(title) + 2), CYAN))
+    print()
+
+    name_width = min(max(len(name) for _, items in groups for name, _, _ in items), 24)
+    available = max(20, width - name_width - 8)
+
+    for section, items in groups:
+        print(paint(f"  {section}", BOLD + YELLOW))
+        print(paint("  " + "─" * min(width - 4, max(len(section), 12)), DIM))
+        for name, command, source in items:
+            shown = command.replace("\t", " ")
+            if len(shown) > available:
+                shown = shown[:available - 1] + "…"
+            print(f"  {paint(name.ljust(name_width), GREEN)}  {shown}")
+        print()
+
+    section_count = len(groups)
+    print(paint(f"  Totale: {total} alias in {section_count} sezioni", DIM))
+    if args.search:
+        print(paint(f"  Ricerca: {args.search}", DIM))
+    print()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
